@@ -1,0 +1,104 @@
+name: Release Candidate Preflight
+
+# Manual validation only. This workflow does not sign, publish, deploy, or
+# create a distributable MSIX installer.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch, tag, or commit SHA to validate
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-preflight-${{ inputs.source_ref }}
+  cancel-in-progress: true
+
+jobs:
+  wta-preflight:
+    name: WTA x64 and ARM64 build validation
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout requested source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Record exact source revision
+        id: revision
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or -not $sha) {
+            throw 'Unable to resolve the checked-out source revision.'
+          }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "Validated source revision: $sha" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Install pinned Rust toolchain and targets
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal --component rustfmt --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check Rust formatting
+        run: |
+          cargo +1.93.0 fmt --manifest-path tools/wta/Cargo.toml --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test WTA x64 binaries
+        run: |
+          cargo +1.93.0 test --locked --bins --target x86_64-pc-windows-msvc --manifest-path tools/wta/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build WTA x64 release binary
+        run: |
+          cargo +1.93.0 build --locked --release --target x86_64-pc-windows-msvc --manifest-path tools/wta/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build WTA ARM64 release binary
+        run: |
+          cargo +1.93.0 build --locked --release --target aarch64-pc-windows-msvc --manifest-path tools/wta/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify build outputs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outputs = @(
+            'tools/wta/target/x86_64-pc-windows-msvc/release/wta.exe',
+            'tools/wta/target/aarch64-pc-windows-msvc/release/wta.exe'
+          )
+          foreach ($path in $outputs) {
+            if (-not (Test-Path $path -PathType Leaf)) {
+              throw "Expected build output missing: $path"
+            }
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash
+            "$path SHA256: $hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
+          @'
+          **Scope:** WTA helper binaries only.
+          **Not included:** Windows Terminal C++ application, MSIX installer, production signature, AWS upload, GitHub release, or WinGet submission.
+          **Next gates:** successful full repository CI, unsigned app-package validation, license/notice review, and separate approval for production signing and publication.
+          '@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload unsigned WTA preflight artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: wta-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            tools/wta/target/x86_64-pc-windows-msvc/release/wta.exe
+            tools/wta/target/aarch64-pc-windows-msvc/release/wta.exe
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
